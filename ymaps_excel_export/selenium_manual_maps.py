@@ -95,7 +95,41 @@ def _find_scrollable_container_js(list_item_css: str) -> str:
     """
 
 
-def _wheel_scroll(driver, delta_y: int, x: int = 220, y: int = 450) -> bool:
+def _ensure_front_and_center(driver) -> Tuple[int, int]:
+    """
+    Поднимает вкладку на передний план и возвращает центр боковой панели
+    (viewer-координаты) для колеса.
+
+    Если вкладка «hidden» (пользователь несколько раз переключал вкладки или
+    открылась новая около: enrich/карточка), Chrome не доставляет ей события
+    колеса через CDP по фиксированным координатам — прокрутка «не подхватывается».
+    Поэтому перед колесом вызываем Page.bringToFront и считаем точку внутри
+    .scroll__container, а не константу (220, 450): панель может быть свёрнута
+    или карта развёрнута на всю ширину.
+    """
+    try:
+        driver.execute_cdp_cmd("Page.bringToFront", {})
+    except Exception:
+        pass
+    try:
+        rect = driver.execute_script(
+            """
+            const el = document.querySelector('.scroll__container') || document.documentElement;
+            const r = el.getBoundingClientRect();
+            return {x: r.left + Math.min(r.width, 300) / 2, y: r.top + Math.min(r.height, 600) / 2,
+                    w: r.width, h: r.height};
+            """
+        ) or {}
+        x = int(rect.get("x") or 220)
+        y = int(rect.get("y") or 450)
+        if x < 5 or y < 5:
+            return 220, 450
+        return x, y
+    except Exception:
+        return 220, 450
+
+
+def _wheel_scroll(driver, delta_y: int, x: Optional[int] = None, y: Optional[int] = None) -> bool:
     """
     Настоящее событие колеса (trusted) по координатам viewport.
     Важно: JS-прыжки scrollTop (и даже CDP-колесо на прокрутке «в один шаг до дна»)
@@ -104,7 +138,14 @@ def _wheel_scroll(driver, delta_y: int, x: int = 220, y: int = 450) -> bool:
     сколько ни жди и ни дёргай list. Медленное колесо (~200-300 px за ~1 с, как
     у человека) в прогонах доходило без единого зависания; поэтому листаем
     только колёсами и ждём, пока спиннер исчезнет, прежде чем крутить дальше.
+
+    Если координаты не заданы — каждый раз вычисляем центр панели и поднимаем
+    вкладку на передний план (см. _ensure_front_and_center).
     """
+    if x is None or y is None:
+        cx, cy = _ensure_front_and_center(driver)
+        x = x if x is not None else cx
+        y = y if y is not None else cy
     try:
         driver.execute_cdp_cmd(
             "Input.dispatchMouseEvent",

@@ -713,6 +713,38 @@ def enrich_company_from_web(st: Settings, c: Company, pool: SeleniumPool, sessio
     return c, stats
 
 
+def _fmt_eta(seconds: float) -> str:
+    """Человекочитаемое «осталось ≈ мм:сс» (или «> 1 ч»)."""
+    if seconds is None or seconds != seconds:  # NaN
+        return "?"
+    try:
+        s = int(max(0, round(float(seconds))))
+    except Exception:
+        return "?"
+    if s >= 3600:
+        h, rem = divmod(s, 3600)
+        m, sec = divmod(rem, 60)
+        return f"{h} ч {m:02d} мин"
+    m, sec = divmod(s, 60)
+    return f"{m}:{sec:02d}"
+
+
+def _progress_line(done: int, total: int, ok: int, failed: int, elapsed: float) -> str:
+    """
+    Строка прогресса: «[ENRICH] 45/172 (26%) ok=44 fail=1 | 0.52 шт/с | прошло 1:26 | осталось ≈ 3:04».
+    ETA считается по средней скорости (прошедшее время / готовые), поэтому
+    после первых 2–3 карточек уже даёт осмысленную оценку.
+    """
+    pct = int(round(100.0 * done / total)) if total > 0 else 100
+    rate = (done / elapsed) if elapsed > 0.1 and done > 0 else 0.0
+    eta = ((total - done) / rate) if rate > 0 else float("inf")
+    eta_txt = _fmt_eta(eta) if eta != float("inf") else "?"
+    return (
+        f"[ENRICH] {done}/{total} ({pct}%) ok={ok} fail={failed} | "
+        f"{rate:.2f} шт/с | прошло {_fmt_eta(elapsed)} | осталось ≈ {eta_txt}"
+    )
+
+
 def _run_web_enrich_serial(
     st: Settings,
     companies: List[Company],
@@ -720,6 +752,13 @@ def _run_web_enrich_serial(
     stats: Dict[str, Any],
 ) -> None:
     """Старое последовательное дозаполнение (WEB_WORKERS <= 1)."""
+    t_start = time.time()
+    total = 0
+    for c in companies:
+        oid = safe_str(getattr(c, "ID", ""))
+        if oid and not (st.WEB_MAX_ITEMS > 0 and total >= st.WEB_MAX_ITEMS):
+            total += 1
+
     done = 0
     with requests.Session() as session:
         for i, c in enumerate(companies, start=1):
@@ -736,7 +775,7 @@ def _run_web_enrich_serial(
             stats["attempted"] += 1
 
             if st.VERBOSE:
-                log(f"[ENRICH] {i}/{len(companies)} oid={oid} mode=WEB")
+                log(f"[ENRICH] {done}/{total} oid={oid} mode=WEB")
 
             try:
                 newc, _ = enrich_company_from_web(st, c, pool, session)
@@ -746,9 +785,15 @@ def _run_web_enrich_serial(
                 stats["failed"] += 1
                 stats["errors"].append(f"{oid}: {e}")
 
+            if st.VERBOSE:
+                log(_progress_line(done, total, stats["success"], stats["failed"], time.time() - t_start))
+
             pause = float(getattr(st, "WEB_REQUEST_PAUSE_SEC", st.SLEEP_SEC))
             if pause > 0:
                 time.sleep(pause)
+
+    if st.VERBOSE and total:
+        log(_progress_line(total, total, stats["success"], stats["failed"], time.time() - t_start))
 
 
 class _Throttle:
@@ -818,6 +863,9 @@ def _run_web_enrich_parallel(
                 sessions.append(s)
         return s
 
+    t_start = time.time()
+    done_counter = {"n": 0}
+
     def enrich_one(i: int, c: Company) -> None:
         oid = safe_str(getattr(c, "ID", ""))
         try:
@@ -827,29 +875,35 @@ def _run_web_enrich_parallel(
             with thr_lock:
                 companies[i] = newc
                 stats["success"] += 1
+                done_counter["n"] += 1
+                done_n = done_counter["n"]
+                ok_n, fail_n = stats["success"], stats["failed"]
             if st.VERBOSE:
-                log(f"[ENRICH] oid={oid} mode=WEB ok")
+                line = _progress_line(done_n, stats["attempted"], ok_n, fail_n, time.time() - t_start)
+                log(f"{line}  oid={oid} ok")
         except Exception as e:
             with thr_lock:
                 stats["failed"] += 1
                 stats["errors"].append(f"{oid}: {e}")
-            log(f"[ENRICH] oid={oid} mode=WEB error: {safe_str(e)[:200]}")
+                done_counter["n"] += 1
+                done_n = done_counter["n"]
+                ok_n, fail_n = stats["success"], stats["failed"]
+            line = _progress_line(done_n, stats["attempted"], ok_n, fail_n, time.time() - t_start)
+            log(f"{line}  oid={oid} ERROR: {safe_str(e)[:200]}")
         finally:
             if pause > 0:
                 time.sleep(pause)
 
     # какие индексы берём
     todo: List[Tuple[int, Company]] = []
-    done = 0
     for i, c in enumerate(companies):
-        if st.WEB_MAX_ITEMS > 0 and done >= st.WEB_MAX_ITEMS:
+        if st.WEB_MAX_ITEMS > 0 and len(todo) >= st.WEB_MAX_ITEMS:
             stats["skipped"] += 1
             continue
         oid = safe_str(getattr(c, "ID", ""))
         if not oid:
             stats["skipped"] += 1
             continue
-        done += 1
         stats["attempted"] += 1
         todo.append((i, c))
 

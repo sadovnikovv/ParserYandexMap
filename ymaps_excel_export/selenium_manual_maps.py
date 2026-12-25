@@ -279,25 +279,16 @@ def _scroll_side_panel_to_end(driver, st: Settings) -> Dict[str, Any]:
                 meta["spinner_wait_sec"] = round(meta["spinner_wait_sec"] + 5.0, 1)
                 log(f"[SELENIUM] ждём загрузку ({waited:.0f}s), карточек: {s['cnt']}")
             if waited >= spinner_hang_limit:
-                # спиннер не уходит: сдвигаемся немного вверх и снова вниз
-                # (надёжное средство «разбудить» список после такой паузы)
-                meta["stuck_rounds"] = int(meta["stuck_rounds"]) + 1
+                # Спиннер висит дольше лимита — это терминальное состояние
+                # «Загрузка...» (новых запросов нет). Вышли из цикла сразу,
+                # оставив всё, что уже собрано: пользователь догрузит вручную.
+                meta["spinner_hang"] = True
+                meta["spinner_hang_at"] = s["cnt"]
                 log(
-                    f"[SELENIUM] спиннер висит {waited:.0f}s при {s['cnt']} карточках "
-                    f"(попытка {meta['stuck_rounds']}) — сдвигаю вверх и обратно"
+                    f"[SELENIUM] спиннер «Загрузка...» не снимается {waited:.0f}s при {s['cnt']} карточках — "
+                    "останавливаем прокрутку (собранное сохраним)"
                 )
-                _wheel_scroll(driver, -step_px)
-                time.sleep(max(0.3, step_sec * 0.5))
-                _wheel_scroll(driver, step_px)
-                time.sleep(max(0.3, step_sec * 0.5))
-                spinner_wait_started = time.time()
-                last_spinner_wait = 0.0
-                if meta["stuck_rounds"] >= 5:
-                    log(
-                        f"[SELENIUM] спиннер не снимается {waited:.0f}s при {s['cnt']} карточках — "
-                        "останавливаем прокрутку"
-                    )
-                    break
+                break
             time.sleep(0.4)
             continue
         else:
@@ -388,13 +379,10 @@ def collect_companies_from_selenium_live_maps(st: Settings) -> Tuple[List[Compan
         if st.SELENIUM_WAIT_FOR_ENTER:
             # Автоскролл: можно выбрать тут же, после настройки зоны/фильтров,
             # чтобы не листать список вручную до Enter.
-            try:
-                ans = _safe_input(
-                    "[SELENIUM] Откройте Яндекс.Карты, выполните поиск, выберите зону/фильтры.\n"
-                    "Автоматически пролистать список до конца? [Y/n]: "
-                )
-            except EOFError:
-                ans = None
+            ans = _safe_input(
+                "[SELENIUM] Откройте Яндекс.Карты, выполните поиск, выберите зону/фильтры.\n"
+                "Автоматически пролистать список до конца? [Y/n]: "
+            )
             if ans is not None:
                 auto_scroll_choice = ans.strip().lower() in ("", "y", "yes", "д", "да")
                 if auto_scroll_choice:
@@ -408,14 +396,12 @@ def collect_companies_from_selenium_live_maps(st: Settings) -> Tuple[List[Compan
                 "Когда будете готовы — нажмите Enter для выгрузки..."
             )
 
-        # Проверить/доскроллить до конца (если автоскролл уже был — повторно не гоняем,
-        # только дожим до конца на случай ручной догрузки).
-        if st.SELENIUM_SCROLL_TO_END:
-            if auto_scroll_choice:
-                request_meta["scroll_behind_enter"] = _scroll_side_panel_to_end(driver, st)
-            else:
-                request_meta["scroll"] = _scroll_side_panel_to_end(driver, st)
-        else:
+        # ВАЖНО: после Enter НЕ прокручиваем повторно — сразу собираем то, что есть
+        # в списке. Если автоскролл не запускался (не было вопроса / выбрали n),
+        # прокручиваем один раз; если автоскролл уже был — просто берём page_source.
+        if st.SELENIUM_SCROLL_TO_END and not auto_scroll_choice:
+            request_meta["scroll"] = _scroll_side_panel_to_end(driver, st)
+        elif not st.SELENIUM_SCROLL_TO_END:
             request_meta["scroll"] = {"enabled": False}
 
         html = driver.page_source or ""

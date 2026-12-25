@@ -713,10 +713,14 @@ def enrich_company_from_web(st: Settings, c: Company, pool: SeleniumPool, sessio
     return c, stats
 
 
-def enrich_companies_web(st: Settings, companies: List[Company], pool: SeleniumPool) -> Dict[str, Any]:
-    stats: Dict[str, Any] = {"attempted": 0, "success": 0, "failed": 0, "skipped": 0, "errors": []}
+def _run_web_enrich_serial(
+    st: Settings,
+    companies: List[Company],
+    pool: SeleniumPool,
+    stats: Dict[str, Any],
+) -> None:
+    """Старое последовательное дозаполнение (WEB_WORKERS <= 1)."""
     done = 0
-
     with requests.Session() as session:
         for i, c in enumerate(companies, start=1):
             if st.WEB_MAX_ITEMS > 0 and done >= st.WEB_MAX_ITEMS:
@@ -742,7 +746,159 @@ def enrich_companies_web(st: Settings, companies: List[Company], pool: SeleniumP
                 stats["failed"] += 1
                 stats["errors"].append(f"{oid}: {e}")
 
-            if st.SLEEP_SEC > 0:
-                time.sleep(float(st.SLEEP_SEC))
+            pause = float(getattr(st, "WEB_REQUEST_PAUSE_SEC", st.SLEEP_SEC))
+            if pause > 0:
+                time.sleep(pause)
+
+
+class _Throttle:
+    """
+    Общий ограничитель частоты стартов запросов на все потоки.
+
+    Каждый поток под замком резервирует себе ближайший «слот» (last + interval)
+    и ВНЕ замка спит до него — так потоки не мешают друг другу, а суммарная
+    частота запросов к Яндексу не превышает 1/min_interval (в среднем).
+    """
+
+    def __init__(self, min_interval: float, lock: Any) -> None:
+        self.min_interval = float(min_interval or 0.0)
+        self.lock = lock
+        self.next_ts = 0.0
+
+    def wait(self) -> None:
+        if self.min_interval <= 0:
+            return
+        with self.lock:
+            now = time.monotonic()
+            slot = self.next_ts if self.next_ts > now else now
+            self.next_ts = slot + self.min_interval
+        delay = slot - time.monotonic()
+        if delay > 0:
+            time.sleep(delay)
+
+
+def _run_web_enrich_parallel(
+    st: Settings,
+    companies: List[Company],
+    pool: SeleniumPool,
+    stats: Dict[str, Any],
+) -> None:
+    """
+    Параллельное дозаполнение WEB: потоки делают I/O (requests получает
+    HTML карточки) и разбор (~0.08 с/шт — GIL не проблема на фоне сетевых
+    ожиданий 0.4-0.7 с). Безопасность:
+      - у каждого потока своя requests.Session (threading.local) — Session не
+        потокобезопасна;
+      - Selenium-fallback (капча) сериализуется через sel_lock: WebDriver и
+        окно Chrome не потокобезопасны;
+      - счётчики stats и вывод лога под lock; запись в companies[i] — по
+        уникальному индексу, поэтому без гонок;
+      - троттлинг: WEB_MIN_INTERVAL_SEC — общий интервал между стартами
+        запросов, WEB_REQUEST_PAUSE_SEC — пауза после каждого запроса в потоке.
+    """
+    from concurrent.futures import ThreadPoolExecutor, as_completed
+    import threading
+
+    workers = max(1, int(getattr(st, "WEB_WORKERS", 1)))
+    min_interval = float(getattr(st, "WEB_MIN_INTERVAL_SEC", 0.0))
+    pause = float(getattr(st, "WEB_REQUEST_PAUSE_SEC", st.SLEEP_SEC))
+
+    local = threading.local()
+    sel_lock = threading.Lock()
+    thr_lock = threading.Lock()
+    throttle = _Throttle(min_interval, thr_lock)
+    sessions: List[requests.Session] = []
+
+    def get_session() -> requests.Session:
+        s = getattr(local, "session", None)
+        if s is None:
+            s = requests.Session()
+            local.session = s
+            with thr_lock:
+                sessions.append(s)
+        return s
+
+    def enrich_one(i: int, c: Company) -> None:
+        oid = safe_str(getattr(c, "ID", ""))
+        try:
+            throttle.wait()
+            session = get_session()
+            newc, _ = enrich_company_from_web(st, c, pool, session)
+            with thr_lock:
+                companies[i] = newc
+                stats["success"] += 1
+            if st.VERBOSE:
+                log(f"[ENRICH] oid={oid} mode=WEB ok")
+        except Exception as e:
+            with thr_lock:
+                stats["failed"] += 1
+                stats["errors"].append(f"{oid}: {e}")
+            log(f"[ENRICH] oid={oid} mode=WEB error: {safe_str(e)[:200]}")
+        finally:
+            if pause > 0:
+                time.sleep(pause)
+
+    # какие индексы берём
+    todo: List[Tuple[int, Company]] = []
+    done = 0
+    for i, c in enumerate(companies):
+        if st.WEB_MAX_ITEMS > 0 and done >= st.WEB_MAX_ITEMS:
+            stats["skipped"] += 1
+            continue
+        oid = safe_str(getattr(c, "ID", ""))
+        if not oid:
+            stats["skipped"] += 1
+            continue
+        done += 1
+        stats["attempted"] += 1
+        todo.append((i, c))
+
+    # Selenium-fallback под sel_lock: оборачиваем pool.get_page_html
+    orig_get_html = pool.get_page_html if pool is not None else None
+    if orig_get_html is not None:
+        def _locked_get_html(url: str) -> str:
+            with sel_lock:
+                return orig_get_html(url)
+        try:
+            pool.get_page_html = _locked_get_html  # type: ignore[method-assign]
+        except Exception:
+            orig_get_html = None
+
+    try:
+        with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="web-enrich") as ex:
+            futs = [ex.submit(enrich_one, i, c) for i, c in todo]
+            for f in as_completed(futs):
+                # исключения уже обработаны внутри enrich_one
+                f.result()
+    finally:
+        if orig_get_html is not None:
+            try:
+                pool.get_page_html = orig_get_html  # type: ignore[method-assign]
+            except Exception:
+                pass
+        for s in sessions:
+            try:
+                s.close()
+            except Exception:
+                pass
+
+
+def enrich_companies_web(st: Settings, companies: List[Company], pool: SeleniumPool) -> Dict[str, Any]:
+    stats: Dict[str, Any] = {
+        "attempted": 0,
+        "success": 0,
+        "failed": 0,
+        "skipped": 0,
+        "errors": [],
+        "workers": int(getattr(st, "WEB_WORKERS", 1) or 1),
+        "min_interval_sec": float(getattr(st, "WEB_MIN_INTERVAL_SEC", 0.0)),
+        "request_pause_sec": float(getattr(st, "WEB_REQUEST_PAUSE_SEC", st.SLEEP_SEC)),
+    }
+
+    workers = int(getattr(st, "WEB_WORKERS", 1) or 1)
+    if workers <= 1:
+        _run_web_enrich_serial(st, companies, pool, stats)
+    else:
+        _run_web_enrich_parallel(st, companies, pool, stats)
 
     return stats

@@ -131,6 +131,17 @@ class Settings:
     WEB_FORCE_OVERWRITE: bool = True
     WEB_MAX_ITEMS: int = 0
     WEB_TIMEOUT_SEC: int = 12
+    # Сколько карточек организаций дозаполнять параллельно (потоки по I/O: requests).
+    # 1 — старое последовательное поведение. Разумно 3-4: при 8+ Яндекс может начать
+    # показывать капчу; Selenium-fallback всегда идёт последовательно под замком.
+    WEB_WORKERS: int = 1
+    # Минимальный интервал между стартами запросов к яндексу (сек) на все потоки.
+    # 0 = без ограничения (только пауза WEB_REQUEST_PAUSE_SEC после каждого запроса).
+    WEB_MIN_INTERVAL_SEC: float = 0.0
+    # Пауза после каждого запроса карточки (сек). Раньше здесь использовался
+    # общий SLEEP_SEC; теперь у WEB-enrich своя пауза, чтобы параллельность
+    # не зависела от паузы API.
+    WEB_REQUEST_PAUSE_SEC: float = 0.5
 
     # ---------------------------
     # Selenium (fallback и SELENIUM-режим)
@@ -258,6 +269,9 @@ class Settings:
             WEB_FORCE_OVERWRITE=env_bool01("WEB_FORCE_OVERWRITE", cls.WEB_FORCE_OVERWRITE),
             WEB_MAX_ITEMS=env_int("WEB_MAX_ITEMS", cls.WEB_MAX_ITEMS),
             WEB_TIMEOUT_SEC=env_int("WEB_TIMEOUT_SEC", cls.WEB_TIMEOUT_SEC),
+            WEB_WORKERS=env_int("WEB_WORKERS", cls.WEB_WORKERS),
+            WEB_MIN_INTERVAL_SEC=env_float("WEB_MIN_INTERVAL_SEC", cls.WEB_MIN_INTERVAL_SEC),
+            WEB_REQUEST_PAUSE_SEC=env_float("WEB_REQUEST_PAUSE_SEC", cls.WEB_REQUEST_PAUSE_SEC),
             CHROME_EXE=env_str("CHROME_EXE", cls.CHROME_EXE),
             DEBUG_HOST=env_str("DEBUG_HOST", cls.DEBUG_HOST),
             DEBUG_PORT=env_int("DEBUG_PORT", cls.DEBUG_PORT),

@@ -30,6 +30,44 @@ _RE_RATING_ALT = re.compile(r'"rating"\s*:\s*"?([0-9]+(?:[.,][0-9]+)?)"?', re.I)
 _RE_HOURS_TEXT_1 = re.compile(r'"Hours"\s*:\s*\{[^{}]*"text"\s*:\s*"([^"]{3,200})"', re.I)
 _RE_HOURS_TEXT_2 = re.compile(r'"hours"\s*:\s*\{[^{}]*"text"\s*:\s*"([^"]{3,200})"', re.I)
 
+# Полный недельный график в HTML карточки (JSON-состояние страницы):
+# "workingTimeText":"пн-ср 12:00–00:00; чт 12:00–21:00; пт-вс 12:00–00:00"
+_RE_WORKING_TIME_TEXT = re.compile(r'"workingTimeText"\s*:\s*"([^"]{1,400})"')
+def _extract_json_array_after(html: str, key: str) -> str:
+    """Достаёт сбалансированный JSON-массив сразу после "key": [...]."""
+    i = (html or "").find('"' + key + '"')
+    if i < 0:
+        return ""
+    j = html.find("[", i + len(key) + 2)
+    if j < 0:
+        return ""
+    depth = 0
+    in_str = False
+    esc = False
+    for k in range(j, min(len(html), j + 20000)):
+        ch = html[k]
+        if in_str:
+            if esc:
+                esc = False
+            elif ch == "\\":
+                esc = True
+            elif ch == '"':
+                in_str = False
+            continue
+        if ch == '"':
+            in_str = True
+        elif ch == "[":
+            depth += 1
+        elif ch == "]":
+            depth -= 1
+            if depth == 0:
+                return html[j : k + 1]
+    return ""
+_RE_OPENING_HOURS_META = re.compile(
+    r'<meta[^>]+itemprop=["\']openingHours["\'][^>]*content=["\']([^"\']+)["\']', re.I
+)
+_RE_META_DAY = re.compile(r"^(Mo|Tu|We|Th|Fr|Sa|Su)\s+(\d{1,2}:\d{2})-(\d{1,2}:\d{2})$")
+
 
 def normalize_phone_ru(s: str) -> str:
     s = safe_str(s)
@@ -276,7 +314,189 @@ def parse_counts_from_dom(html: str) -> Tuple[str, str]:
     return rating_count, review_count
 
 
+_WEEKDAY_SHORT_RU = ("пн", "вт", "ср", "чт", "пт", "сб", "вс")
+
+
+def _fmt_hm(hm: Any) -> str:
+    try:
+        h = int(hm.get("hours", 0))
+        m = int(hm.get("minutes", 0))
+    except Exception:
+        return ""
+    return f"{h:02d}:{m:02d}"
+
+
+def _fmt_interval(iv: Any) -> str:
+    if not isinstance(iv, dict):
+        return ""
+    a = _fmt_hm(iv.get("from"))
+    b = _fmt_hm(iv.get("to"))
+    if not a or not b:
+        return ""
+    if a == "00:00" and b == "00:00":
+        return "круглосуточно"
+    return f"{a}–{b}"
+
+
+def _day_schedule(day: Any) -> str:
+    """Сжатая строка графика на один день: '12:00–23:00', '' (выходной), 'круглосуточно'."""
+    if day is None:
+        return ""
+    if isinstance(day, dict):
+        day = [day]
+    if not isinstance(day, list):
+        return ""
+    parts: List[str] = []
+    for iv in day:
+        p = _fmt_interval(iv)
+        if p and p not in parts:
+            parts.append(p)
+    if not parts:
+        return ""
+    if all(p == "круглосуточно" for p in parts):
+        return "круглосуточно"
+    return ", ".join(p for p in parts if p != "круглосуточно") or "круглосуточно"
+
+
+def _day_group_label(a: int, b: int) -> str:
+    """a..b — индексы 0..6 (пн..вс), a<=b. Возвращает "пн", "пн-ср", "пн,ср,пт"."""
+    if a == b:
+        return _WEEKDAY_SHORT_RU[a]
+    if b - a == 1:
+        return f"{_WEEKDAY_SHORT_RU[a]}-{_WEEKDAY_SHORT_RU[b]}"
+    return f"{_WEEKDAY_SHORT_RU[a]}-{_WEEKDAY_SHORT_RU[b]}"
+
+
+def format_weekly_schedule(days: List[str]) -> str:
+    """
+    Сжимает 7-дневный график (пн..вс, каждый — строка из _day_schedule) в
+    компактную строку для Excel:
+      все 24/7                        -> "круглосуточно"
+      все одинаковые                  -> "ежедневно 12:00–00:00"
+      остальные                       -> "пн-ср 12:00–00:00; чт 12:00–21:00; пт-вс 12:00–00:00"
+    Соседние одинаковые дни объединяются диапазоном; если одинаковы дни
+    на стыке вс/пн — показываются двумя частями ("сб 12:00–23:00; вс-пн ...").
+    Выходные дни (пустая строка) опускаются.
+    """
+    if len(days) != 7 or not any(days):
+        return ""
+    if all(d == days[0] for d in days):
+        if days[0] == "круглосуточно":
+            return "круглосуточно"
+        return f"ежедневно {days[0]}"
+
+    groups: List[List[Any]] = []
+    for i, s in enumerate(days):
+        if groups and groups[-1][2] == s and groups[-1][1] == i - 1:
+            groups[-1][1] = i
+        else:
+            groups.append([i, i, s])
+
+    parts: List[str] = []
+    for a, b, s in groups:
+        if not s:
+            continue
+        label = _day_group_label(a, b)
+        parts.append(f"{label} {s}")
+    return "; ".join(parts)
+
+
+def _parse_working_time_json(match_text: str) -> str:
+    # \u2013 в JSON-строках не трогаем, читается только числовая часть.
+    try:
+        data = json.loads(match_text)
+    except Exception:
+        return ""
+    if not isinstance(data, list) or len(data) != 7:
+        return ""
+    days = [_day_schedule(d) for d in data]
+    return format_weekly_schedule(days)
+
+
+def _parse_meta_opening_hours(html: str) -> str:
+    items = _RE_OPENING_HOURS_META.findall(html or "")
+    if not items:
+        return ""
+    days = [""] * 7
+    idx = {"Mo": 0, "Tu": 1, "We": 2, "Th": 3, "Fr": 4, "Sa": 5, "Su": 6}
+    for it in items:
+        m = _RE_META_DAY.match(safe_str(it))
+        if not m:
+            continue
+        code, a, b = m.group(1), m.group(2), m.group(3)
+        a = a.rjust(5, "0") if len(a) == 4 else a
+        b = b.rjust(5, "0") if len(b) == 4 else b
+        days[idx[code]] = "круглосуточно" if (a == "00:00" and b in ("00:00", "23:59")) else f"{a}–{b}"
+    return format_weekly_schedule(days)
+
+
+def _parse_working_time_json(match_text: str) -> str:
+    # \u2013 в JSON-строке (en dash в рабочем тексте) — не трогаем, только числа.
+    try:
+        data = json.loads(match_text)
+    except Exception:
+        return ""
+    if not isinstance(data, list) or len(data) != 7:
+        return ""
+    days = [_day_schedule(d) for d in data]
+    return format_weekly_schedule(days)
+
+
+def _parse_meta_opening_hours(html: str) -> str:
+    items = _RE_OPENING_HOURS_META.findall(html or "")
+    if not items:
+        return ""
+    days = [""] * 7
+    idx = {"Mo": 0, "Tu": 1, "We": 2, "Th": 3, "Fr": 4, "Sa": 5, "Su": 6}
+    for it in items:
+        m = _RE_META_DAY.match(safe_str(it))
+        if not m:
+            continue
+        code, a, b = m.group(1), m.group(2), m.group(3)
+        a = a.rjust(5, "0") if len(a) == 4 else a
+        b = b.rjust(5, "0") if len(b) == 4 else b
+        days[idx[code]] = "круглосуточно" if (a == "00:00" and b in ("00:00", "23:59")) else f"{a}–{b}"
+    return format_weekly_schedule(days)
+
+
+def parse_schedule_from_html(html: str) -> str:
+    """
+    Недельный график работы организации в одной строке для Excel.
+
+    Источники (по убыванию надёжности):
+      1) JSON "workingTime" в состоянии страницы карточки (7 дней пн..вс);
+      2) готовый текст "workingTimeText" (уже сжат Яндексом);
+      3) meta itemprop="openingHours" (Mo 07:00-05:00 ...).
+    Если ничего нет — "".
+    """
+    wt_json = _extract_json_array_after(html or "", "workingTime")
+    if wt_json:
+        s = _parse_working_time_json(wt_json)
+        if s:
+            return s
+
+    m = _RE_WORKING_TIME_TEXT.search(html or "")
+    if m:
+        s = safe_str(m.group(1))
+        # В тексте Яндекса "ежедневно, " — убираем запятую для компактности.
+        s = re.sub(r"^ежедневно,\s*", "ежедневно ", s)
+        if s and len(s) <= 300:
+            return s
+
+    return _parse_meta_opening_hours(html)
+
+
 def parse_worktime_from_html(html: str) -> str:
+    """
+    График работы для колонки «Режим работы».
+
+    Сначала пытаемся взять недельный график (см. parse_schedule_from_html);
+    если его нет — оставляем старое поведение (статус "Открыто до ...").
+    """
+    sched = parse_schedule_from_html(html)
+    if sched:
+        return sched
+
     m = _RE_HOURS_TEXT_1.search(html or "") or _RE_HOURS_TEXT_2.search(html or "")
     if m:
         return safe_str(m.group(1))
@@ -430,7 +650,12 @@ def enrich_company_from_web(st: Settings, c: Company, pool: SeleniumPool, sessio
     rating_count = rating_count or dom_rating_count
     review_count = review_count or dom_review_count
 
-    worktime = parse_worktime_from_html(html)
+    # График работы: полный недельный график (из "workingTime" карточки) важнее
+    # статуса из выдачи ("Открыто до ..." / "До закрытия N мин") — поэтому
+    # перезаписываем всегда, если график найден. Если графика нет — старое
+    # поведение: дописываем только пустое поле.
+    schedule = parse_schedule_from_html(html)
+    worktime = schedule or parse_worktime_from_html(html)
 
     changed = 0
     overwrite = bool(st.WEB_FORCE_OVERWRITE)
@@ -451,8 +676,12 @@ def enrich_company_from_web(st: Settings, c: Company, pool: SeleniumPool, sessio
     changed += set_if_needed(c, "Количество_оценок", rating_count, overwrite=overwrite)   # <-- НОВОЕ
     changed += set_if_needed(c, "Количество_отзывов", review_count, overwrite=overwrite)
 
-    # Режим работы НЕ перезаписываем агрессивно (обычно он уже есть из выдачи)
-    changed += set_if_needed(c, "Режим_работы", worktime, overwrite=False)
+    if schedule:
+        if safe_str(getattr(c, "Режим_работы", "")) != schedule:
+            setattr(c, "Режим_работы", schedule)
+            changed += 1
+    else:
+        changed += set_if_needed(c, "Режим_работы", worktime, overwrite=False)
 
     # raw_json trace
     try:

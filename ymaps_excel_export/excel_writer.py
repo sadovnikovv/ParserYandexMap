@@ -147,13 +147,20 @@ def write_companies_sheet(ws, st: Settings, companies: List[Company]) -> None:
     idx_rating = _find_col_idx(st.HEADERS, "Рейтинг")
     idx_rating_count = _find_col_idx(st.HEADERS, "Количество оценок")
     idx_reviews = _find_col_idx(st.HEADERS, "Количество отзывов")
+    idx_worktime = _find_col_idx(st.HEADERS, "Режим работы")
+
+    # Колонки, которые всегда пишутся в одну строку (без переноса):
+    # raw_json — техническое поле; Режим работы — компактный недельный график
+    # вроде "пн-чт 12:00–00:00; пт 12:00–21:00; сб-вс 12:00–00:00", его лучше
+    # видеть целиком в одной строке, а не обрезком в несколько строк.
+    nowrap_cols = {c for c in (idx_raw, idx_worktime) if c is not None}
 
     # 1) Выравнивание + числовые форматы
     for rr in range(2, ws.max_row + 1):
         for cc in range(1, ws.max_column + 1):
             cell = ws.cell(row=rr, column=cc)
             cell.font = body_font
-            cell.alignment = align_nowrap if (idx_raw is not None and cc == idx_raw) else align_wrap
+            cell.alignment = align_nowrap if cc in nowrap_cols else align_wrap
 
         # ID — целое (без E+11)
         if idx_id is not None:
@@ -194,13 +201,16 @@ def write_companies_sheet(ws, st: Settings, companies: List[Company]) -> None:
     for colnum, header in enumerate(st.HEADERS, start=1):
         colletter = get_column_letter(colnum)
         maxlen = max(10, len(header) + 2)
+        # Режим работы — однострочный: даём ширину под самую длинную строку
+        # (до 55 символов, чтобы колонка не раздувала лист на весь экран).
+        limit = 55 if colnum == idx_worktime else 60
 
         for row in ws.iter_rows(min_row=1, min_col=colnum, max_col=colnum, max_row=ws.max_row):
             cell = row[0]
             if cell.value is None:
                 continue
             s = str(cell.value)
-            maxlen = max(maxlen, min(len(s), 60))
+            maxlen = max(maxlen, min(len(s), limit))
 
         ws.column_dimensions[colletter].width = min(max(maxlen, 10), 60)
 
@@ -210,7 +220,7 @@ def write_companies_sheet(ws, st: Settings, companies: List[Company]) -> None:
 
     wrap_cols: List[int] = []
     for colnum in range(1, len(st.HEADERS) + 1):
-        if idx_raw is not None and colnum == idx_raw:
+        if colnum in nowrap_cols:
             continue
         wrap_cols.append(colnum)
 

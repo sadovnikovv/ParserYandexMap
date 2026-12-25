@@ -1,32 +1,44 @@
+# ===== IDE / локальные настройки =====
 .idea/workspace.xml
 .idea/tasks.xml
 .idea/shelf/
 .idea/dataSources/
 .idea/dataSources.local.xml
+.vscode/
+*.swp
+
+# ===== секреты =====
 .env
+
+# ===== локальные скрипты и артефакты отладки =====
+cc.ps1
 .debug_extra/
+debug_extra/
+project_tree*.txt
+_excel_export, update README and deps*
 
-
-# venv / python cache
+# ===== Python =====
 .venv/
 __pycache__/
 *.pyc
+.pytest_cache/
+*.egg-info/
+build/
+dist/
 
-# runtime/debug artifacts
+# ===== runtime-артефакты Chrome / Selenium =====
 ChromeProfile9222/
-debug_extra/
+chrome-profile*/
 
-# inputs (локальные сохранённые html)
+# ===== входные HTML (локальные сохранённые страницы) =====
 html/
 html/*.html
 !html/.gitkeep
 
-# outputs
+# ===== выходные Excel =====
 results/
 results/*
 !results/.gitkeep
-
-# Excel outputs in root (на случай старых запусков)
 out_*.xlsx
 ~$out_*.xlsx
-
+*.xlsx

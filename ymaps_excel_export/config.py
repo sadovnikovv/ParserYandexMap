@@ -153,8 +153,21 @@ class Settings:
     SELENIUM_WAIT_FOR_ENTER: bool = True
     SELENIUM_SCROLL_TO_END: bool = True
     SELENIUM_SCROLL_MAX_SEC: float = 180.0
-    SELENIUM_SCROLL_STEP_SEC: float = 0.7
+    # Пауза между шагами колеса (сек) и размер шага (px).
+    # Медленно, как человек: ~220 px/шаг, ~1 с пауза — менять с осторожностью,
+    # быстрые скачки колеса/JS-прыжки scrollTop приводят к вечному «Загрузка...».
+    SELENIUM_SCROLL_STEP_SEC: float = 1.0
+    SELENIUM_SCROLL_STEP_PX: int = 220
+    # Сколько секунд подряд не должна расти выдача, чтобы считать, что список кончился
+    # (в секундах реального времени: «шаг * 8»; в прогонах были паузы 15-60 с).
     SELENIUM_SCROLL_STABLE_ROUNDS: int = 8
+    # Если спиннер «Загрузка...» висит дольше этого — логируем и делаем попытку
+    # (после 5 таких попыток прокрутка останавливается).
+    SELENIUM_SCROLL_SPINNER_HANG_SEC: float = 25.0
+    # Сколько секунд без прироста карточек считаем «конец списка», даже если маркер
+    # add-business-view не найден. По умолчанию равно SELENIUM_SCROLL_MAX_SEC:
+    # до этого момента крутим/пробуждаем список; выход раньше — только по маркеру.
+    SELENIUM_SCROLL_QUIET_BREAK_SEC: float = 180.0
     SELENIUM_LIST_ITEM_CSS: str = '[data-object="search-list-item"][data-id]'
     SELENIUM_END_MARKER_CSS: str = '[class*="add-business-view"]'
     SELENIUM_OPEN_URL_IN_NEW_TAB: bool = True
@@ -274,6 +287,15 @@ class Settings:
             ),
             SELENIUM_SCROLL_STEP_SEC=env_float(
                 "SELENIUM_SCROLL_STEP_SEC", cls.SELENIUM_SCROLL_STEP_SEC
+            ),
+            SELENIUM_SCROLL_STEP_PX=env_int(
+                "SELENIUM_SCROLL_STEP_PX", cls.SELENIUM_SCROLL_STEP_PX
+            ),
+            SELENIUM_SCROLL_SPINNER_HANG_SEC=env_float(
+                "SELENIUM_SCROLL_SPINNER_HANG_SEC", cls.SELENIUM_SCROLL_SPINNER_HANG_SEC
+            ),
+            SELENIUM_SCROLL_QUIET_BREAK_SEC=env_float(
+                "SELENIUM_SCROLL_QUIET_BREAK_SEC", cls.SELENIUM_SCROLL_QUIET_BREAK_SEC
             ),
             SELENIUM_SCROLL_STABLE_ROUNDS=env_int(
                 "SELENIUM_SCROLL_STABLE_ROUNDS", cls.SELENIUM_SCROLL_STABLE_ROUNDS
